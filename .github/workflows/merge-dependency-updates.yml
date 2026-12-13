@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: write
       contents: write
       pull-requests: read
     env:
@@ -208,3 +209,4 @@ jobs:
             echo "::error::The fast-forward failed without a stale base. No rebase requested."
             exit 1
           fi
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"

@@ -44,6 +44,8 @@ jobs:
           diagnostic-endpoint: ""
       - name: Use the Nix cache
         uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025
+        with:
+          read-only: ${{ github.event_name == 'pull_request' }}
       - name: Check the flake
         run: nix flake check --no-update-lock-file --print-build-logs
       - name: Build the tool
