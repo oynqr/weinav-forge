@@ -351,13 +351,18 @@ fn reviewed_satellites_flagged_at_build_time_match_huawei() -> Result<()> {
 #[test]
 #[ignore = "requires the author's reviewed Huawei AGNSS"]
 fn reviewed_huawei_agnss_is_not_refused_for_its_dates() -> Result<()> {
-    use weinav_forge::{agnss, time::Instant};
+    use weinav_forge::{agnss, rinex::Broadcast, time::Instant};
     let root = PathBuf::from(
         std::env::var_os("WEINAV_REVIEW_FIXTURES")
             .context("set WEINAV_REVIEW_FIXTURES to the gen3-evidence directory")?,
     );
     let bytes =
         fs::read(root.join("x/huawei/659dea01-0fbb-41e4-8876-e5eb5eeecc95/HW_AGNSS_RTCM_33"))?;
+    let mut broadcast = Broadcast::default();
+    broadcast.add(&fs::read(
+        root.join("agent_satdrops/brdc/BRDC00WRD_S_20262690000_01D_MN.rnx.gz"),
+    )?)?;
+    let huawei = agnss::Origin::Huawei(&broadcast);
     let at = Instant::parse("2026-09-26T05:43:07Z")?;
     type FieldChange = (u16, &'static str, fn(f64) -> f64);
     let edit = |number: u16, field: &str, change: fn(f64) -> f64| -> Result<Vec<u8>> {
@@ -372,28 +377,59 @@ fn reviewed_huawei_agnss_is_not_refused_for_its_dates() -> Result<()> {
         }
         Ok(edited)
     };
-    assert!(agnss::validate_fresh(&bytes, at, true)?.is_empty());
-    let observed: [FieldChange; 3] = [
-        (1046, "week", |v| v + 1.0),
-        (1020, "nt", |v| v + 1.0),
-        (1020, "nt", |v| v - 8.0),
+    assert!(agnss::validate_fresh(&bytes, at, agnss::Origin::Open)?.is_empty());
+    let unhealthy_in_broadcast =
+        "AGNSS: 2 GLONASS ephemerides have no healthy broadcast record to confirm their position";
+    let accepted: [(FieldChange, &[&str]); 5] = [
+        (
+            (1046, "week", |v| v + 1.0),
+            &["AGNSS: 28 Galileo ephemerides carry a week +1 from their time of week"],
+        ),
+        (
+            (1020, "nt", |v| v + 1.0),
+            &[
+                unhealthy_in_broadcast,
+                "AGNSS: 23 GLONASS ephemerides carry a day +1 from their time of day",
+            ],
+        ),
+        (
+            (1020, "nt", |v| v - 8.0),
+            &[
+                unhealthy_in_broadcast,
+                "AGNSS: 23 GLONASS ephemerides carry a day -8 from their time of day",
+            ],
+        ),
+        (
+            (1020, "nt", |v| v - 400.0),
+            &[
+                unhealthy_in_broadcast,
+                "AGNSS: 23 GLONASS ephemerides carry a day -400 from their time of day",
+            ],
+        ),
+        (
+            (1020, "n4", |v| v - 1.0),
+            &[
+                unhealthy_in_broadcast,
+                "AGNSS: 23 GLONASS ephemerides carry a day -1461 from their time of day",
+            ],
+        ),
     ];
-    for (number, field, change) in observed {
+    for ((number, field, change), expected) in accepted {
         let edited = edit(number, field, change)?;
-        let notes = agnss::validate_fresh(&edited, at, false)?;
-        assert_eq!(notes.len(), 1, "{number} {field}: {notes:?}");
+        let notes = agnss::validate_fresh(&edited, at, huawei)?;
+        assert_eq!(notes, expected, "{number} {field}");
         assert!(
-            agnss::validate_fresh(&edited, at, true).is_err(),
+            agnss::validate_fresh(&edited, at, agnss::Origin::Open).is_err(),
             "{number} {field}"
         );
     }
     const TOE_3_H_59_MIN_BEFORE: f64 = 524640.0;
     const TOE_4_H_01_MIN_BEFORE: f64 = 524520.0;
     let galileo_near_limit = edit(1046, "toe", |_| TOE_3_H_59_MIN_BEFORE)?;
-    agnss::validate_fresh(&galileo_near_limit, at, true)?;
-    agnss::validate_fresh(&galileo_near_limit, at, false)?;
+    agnss::validate_fresh(&galileo_near_limit, at, agnss::Origin::Open)?;
+    agnss::validate_fresh(&galileo_near_limit, at, huawei)?;
     let refusal = |bytes: &[u8], at: Instant| -> Result<String> {
-        match agnss::validate_fresh(bytes, at, false) {
+        match agnss::validate_fresh(bytes, at, huawei) {
             Ok(notes) => anyhow::bail!("accepted: {notes:?}"),
             Err(error) => Ok(error.to_string()),
         }
@@ -402,8 +438,8 @@ fn reviewed_huawei_agnss_is_not_refused_for_its_dates() -> Result<()> {
         ((1046, "week", |v| v + 2.0), "AGNSS Galileo week +2"),
         ((1046, "week", |v| v - 1.0), "AGNSS Galileo week -1"),
         ((1020, "nt", |v| v + 2.0), "AGNSS GLONASS day +2"),
-        ((1020, "nt", |v| v - 9.0), "AGNSS GLONASS day -9"),
-        ((1020, "n4", |v| v - 1.0), "AGNSS GLONASS day -1461"),
+        ((1020, "n4", |v| v + 1.0), "AGNSS GLONASS day +1461"),
+        ((1020, "x", |v| v + 1.0), "m from its broadcast position"),
         (
             (1046, "toe", |_| TOE_4_H_01_MIN_BEFORE),
             "stale AGNSS message 1046",
@@ -483,8 +519,10 @@ fn stream(messages: &[rtcm::Message]) -> Result<Vec<u8>> {
 }
 
 fn huawei_refusal(messages: &[rtcm::Message], at: &str) -> Result<String> {
-    use weinav_forge::{agnss, time::Instant};
-    match agnss::validate_fresh(&stream(messages)?, Instant::parse(at)?, false) {
+    use weinav_forge::{agnss, rinex::Broadcast, time::Instant};
+    let broadcast = Broadcast::default();
+    let huawei = agnss::Origin::Huawei(&broadcast);
+    match agnss::validate_fresh(&stream(messages)?, Instant::parse(at)?, huawei) {
         Ok(notes) => anyhow::bail!("accepted at {at}: {notes:?}"),
         Err(error) => Ok(error.to_string()),
     }
@@ -493,7 +531,9 @@ fn huawei_refusal(messages: &[rtcm::Message], at: &str) -> Result<String> {
 #[test]
 #[ignore = "requires the author's reviewed week-end AGNSS"]
 fn reviewed_week_end_gps_week_is_read_as_the_transmission_week() -> Result<()> {
-    use weinav_forge::{agnss, time::Instant};
+    use weinav_forge::{agnss, rinex::Broadcast, time::Instant};
+    let broadcast = Broadcast::default();
+    let origin = agnss::Origin::Huawei(&broadcast);
     const TRANSMISSION_LEAD_S: f64 = 7200.0;
     const LAST_TOE_OF_WEEK: f64 = 604784.0;
     const NEW_WEEK: f64 = 2438.0;
@@ -507,9 +547,9 @@ fn reviewed_week_end_gps_week_is_read_as_the_transmission_week() -> Result<()> {
     let note = format!("AGNSS: {lagging} GPS ephemerides carry the transmission week");
     for at in ["2026-09-26T22:13:37Z", "2026-09-26T22:20:37Z"] {
         let bytes = stream(&huawei)?;
-        let notes = agnss::validate_fresh(&bytes, Instant::parse(at)?, false)?;
+        let notes = agnss::validate_fresh(&bytes, Instant::parse(at)?, origin)?;
         assert!(notes.contains(&note), "{at}: {notes:?}");
-        assert!(agnss::validate_fresh(&bytes, Instant::parse(at)?, true).is_err());
+        assert!(agnss::validate_fresh(&bytes, Instant::parse(at)?, agnss::Origin::Open).is_err());
     }
     let without_bds: Vec<_> = huawei
         .iter()
@@ -530,7 +570,7 @@ fn reviewed_week_end_gps_week_is_read_as_the_transmission_week() -> Result<()> {
     let reason = huawei_refusal(&open_a_week_later, "2026-10-03T23:11:22Z")?;
     assert!(reason.contains("no 1042 or mid-week 1019"), "{reason}");
     let at = Instant::parse("2026-09-26T23:11:22Z")?;
-    assert!(agnss::validate_fresh(&stream(&open)?, at, false)?.is_empty());
+    assert!(agnss::validate_fresh(&stream(&open)?, at, origin)?.is_empty());
     let mut relabelled = open.clone();
     let first_toe_zero = relabelled
         .iter_mut()
@@ -580,14 +620,14 @@ fn reviewed_week_end_gps_week_is_read_as_the_transmission_week() -> Result<()> {
     let after_rollover = "2026-09-27T00:20:05Z";
     let mut cut_in = gps_and_current_bds(after_rollover)?;
     cut_in.push(gps_set(7184.0, NEW_WEEK)?);
-    let notes = agnss::validate_fresh(&stream(&cut_in)?, Instant::parse(after_rollover)?, false)?;
+    let notes = agnss::validate_fresh(&stream(&cut_in)?, Instant::parse(after_rollover)?, origin)?;
     assert!(notes.contains(&note), "{notes:?}");
     let before_rollover = "2026-09-26T23:09:42Z";
     let lagging_only = gps_and_current_bds(before_rollover)?;
     let notes = agnss::validate_fresh(
         &stream(&lagging_only)?,
         Instant::parse(before_rollover)?,
-        false,
+        origin,
     )?;
     assert!(notes.contains(&note), "{notes:?}");
     let mut labelled_ahead = lagging_only;
@@ -848,10 +888,14 @@ fn reviewed_open_agnss_ages_out_with_the_glonass_broadcast() -> Result<()> {
     )?)?;
     let at = Instant::parse("2026-09-26T05:43:07Z")?;
     let (bytes, _, _) = agnss::build(&broadcast, &System::ALL, at, None)?;
-    agnss::validate_fresh(&bytes, at, true)?;
-    agnss::validate_fresh(&bytes, Instant::parse("2026-09-26T06:14:00Z")?, true)?;
+    agnss::validate_fresh(&bytes, at, agnss::Origin::Open)?;
+    agnss::validate_fresh(
+        &bytes,
+        Instant::parse("2026-09-26T06:14:00Z")?,
+        agnss::Origin::Open,
+    )?;
     let late = Instant::parse("2026-09-26T06:16:00Z")?;
-    let error = agnss::validate_fresh(&bytes, late, true).unwrap_err();
+    let error = agnss::validate_fresh(&bytes, late, agnss::Origin::Open).unwrap_err();
     assert!(error.to_string().contains("1020"), "{error:#}");
     Ok(())
 }
@@ -883,7 +927,7 @@ fn reviewed_open_agnss_omits_only_stale_glonass() -> Result<()> {
     assert!(!notes.iter().any(|n| n.contains("omitted")), "{notes:?}");
     let late = Instant::parse("2026-09-26T06:16:00Z")?;
     let (bytes, notes, omitted) = agnss::build(&broadcast, &System::ALL, late, None)?;
-    agnss::validate_fresh(&bytes, late, true)?;
+    agnss::validate_fresh(&bytes, late, agnss::Origin::Open)?;
     assert_eq!(count(&bytes, 1020)?, 0);
     assert!(omitted[&System::Glonass] > 0);
     assert!(count(&bytes, 1019)? > 0 && count(&bytes, 1042)? > 0 && count(&bytes, 1046)? > 0);
@@ -1018,7 +1062,7 @@ fn reviewed_open_agnss_omits_stale_bds_until_none_is_within_two_hours() -> Resul
     let newest_bds_105_min_old = Instant::parse("2026-09-26T06:45:00Z")?;
     let (bytes, notes, omitted) =
         agnss::build(&broadcast, &System::ALL, newest_bds_105_min_old, None)?;
-    agnss::validate_fresh(&bytes, newest_bds_105_min_old, true)?;
+    agnss::validate_fresh(&bytes, newest_bds_105_min_old, agnss::Origin::Open)?;
     assert!(omitted[&System::Bds] > 0);
     for payload in rtcm::payloads(&bytes)? {
         assert_ne!(rtcm::Message::decode(payload)?.number, 1042);

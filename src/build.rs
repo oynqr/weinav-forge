@@ -1,4 +1,5 @@
 use crate::{
+    agnss::Origin,
     cache::{self, Manifest, Source},
     orbit,
     policy::{Flavor, Plan, Role, System},
@@ -167,6 +168,13 @@ impl Inputs {
             "wum-nrt" => Some(Role::BdsPrediction),
             "qzu" => Some(Role::QzsPrediction),
             _ => None,
+        }
+    }
+
+    pub fn agnss_origin(&self, flavor: Flavor) -> Origin<'_> {
+        match flavor {
+            Flavor::Huawei | Flavor::HuaweiPlus => Origin::Huawei(&self.broadcast),
+            Flavor::OpenPlus | Flavor::Open => Origin::Open,
         }
     }
 
@@ -692,7 +700,7 @@ pub fn assemble(
         product.notes.extend(crate::agnss::validate_fresh(
             &bytes,
             at,
-            plan.products["HW_AGNSS_RTCM_33"].orbit != "hw",
+            inputs.agnss_origin(flavor),
         )?);
         product.files.insert("HW_AGNSS_RTCM_33".into(), bytes);
     }

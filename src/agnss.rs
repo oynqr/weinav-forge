@@ -276,12 +276,42 @@ pub fn build(
     Ok((out, notes, omitted))
 }
 
-pub fn validate_fresh(bytes: &[u8], at: Instant, absolute_dates: bool) -> Result<Vec<String>> {
+const GLONASS_POSITION_LIMIT_M: f64 = 200.0;
+
+#[derive(Clone, Copy)]
+pub enum Origin<'a> {
+    Open,
+    Huawei(&'a Broadcast),
+}
+
+fn glonass_offset_m(message: &Message, broadcast: &Broadcast, time: f64) -> Result<Option<f64>> {
+    let slot = message.values["slot"] as u8;
+    let Some(nav) = broadcast
+        .nearest_toe(System::Glonass, slot, time)
+        .filter(|nav| nav.healthy())
+    else {
+        return Ok(None);
+    };
+    let reference = nav.state(time)?.position;
+    Ok(Some(
+        ["x", "y", "z"]
+            .into_iter()
+            .zip(reference)
+            .map(|(axis, expected)| (message.values[axis] * 1000.0 - expected).powi(2))
+            .sum::<f64>()
+            .sqrt(),
+    ))
+}
+
+pub fn validate_fresh(bytes: &[u8], at: Instant, origin: Origin) -> Result<Vec<String>> {
+    let absolute_dates = matches!(origin, Origin::Open);
     let now = at.gps() as f64;
     let moscow = at.0 + chrono::Duration::hours(3);
     let mut gps = 0;
     let mut weeks = BTreeMap::<i64, usize>::new();
     let mut days = BTreeMap::<i64, usize>::new();
+    let mut confirmed = 0;
+    let mut unconfirmed = 0;
     let mut transmission_week = 0;
     let mut anchors = 0;
     let mut week_of_early_toe = 0;
@@ -343,15 +373,26 @@ pub fn validate_fresh(bytes: &[u8], at: Instant, absolute_dates: bool) -> Result
                         .context("invalid RTCM GLONASS cycle")?;
                 let difference =
                     (base + chrono::Duration::days(m.values["nt"] as i64 - 1) - date).num_days();
-                if absolute_dates {
-                    ensure!(difference == 0, "stale GLONASS RTCM day");
-                } else {
-                    ensure!(
-                        (-8..=1).contains(&difference),
-                        "AGNSS GLONASS day {difference:+} from its time of day"
-                    );
-                    if difference != 0 {
-                        *days.entry(difference).or_default() += 1;
+                match origin {
+                    Origin::Open => ensure!(difference == 0, "stale GLONASS RTCM day"),
+                    Origin::Huawei(broadcast) => {
+                        ensure!(
+                            difference <= 1,
+                            "AGNSS GLONASS day {difference:+} from its time of day"
+                        );
+                        if difference != 0 {
+                            *days.entry(difference).or_default() += 1;
+                        }
+                        if let Some(offset) = glonass_offset_m(&m, broadcast, now + dt)? {
+                            ensure!(
+                                offset <= GLONASS_POSITION_LIMIT_M,
+                                "AGNSS GLONASS slot {} is {offset:.0} m from its broadcast position",
+                                m.values["slot"]
+                            );
+                            confirmed += 1;
+                        } else {
+                            unconfirmed += 1;
+                        }
                     }
                 }
             }
@@ -378,10 +419,135 @@ pub fn validate_fresh(bytes: &[u8], at: Instant, absolute_dates: bool) -> Result
             "AGNSS: {count} Galileo ephemerides carry a week {difference:+} from their time of week"
         ));
     }
+    if !days.is_empty() {
+        ensure!(
+            confirmed > 0,
+            "AGNSS: the GLONASS day is wrong, and no healthy broadcast record confirms a position"
+        );
+        if unconfirmed > 0 {
+            notes.push(format!(
+                "AGNSS: {unconfirmed} GLONASS ephemerides have no healthy broadcast record to confirm their position"
+            ));
+        }
+    }
     for (difference, count) in days {
         notes.push(format!(
             "AGNSS: {count} GLONASS ephemerides carry a day {difference:+} from their time of day"
         ));
     }
     Ok(notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: &str = "2026-12-15T15:15:26Z";
+    const GPS_TOE_16_00: f64 = 230400.0;
+    const PLACE: [f64; 3] = [15000.0, 5000.0, 20000.0];
+    const OTHER_PLACE: [f64; 3] = [15001.0, 5000.0, 20000.0];
+    const HEALTHY: f64 = 0.0;
+    const UNHEALTHY: f64 = 1.0;
+
+    fn broadcast(slot: u8, place: [f64; 3], health: f64) -> Result<Broadcast> {
+        let line = |values: [f64; 4]| {
+            let [a, b, c, d] = values;
+            format!("    {a:19.12E}{b:19.12E}{c:19.12E}{d:19.12E}\n")
+        };
+        let mut text = format!(
+            "{:>9}{:51}RINEX VERSION / TYPE\n{:60}END OF HEADER\n",
+            "3.05", "", ""
+        );
+        let clock = format!("{0:19.12E}{0:19.12E}{0:19.12E}\n", 0.0);
+        text.push_str(&format!("G01 2026 12 15 16 00 00{clock}"));
+        for row in 0..7 {
+            let toe = if row == 2 { GPS_TOE_16_00 } else { 0.0 };
+            text.push_str(&line([toe, 0.0, 0.0, 0.0]));
+        }
+        text.push_str(&format!("R{slot:02} 2026 12 15 15 15 00{clock}"));
+        for (axis, last) in place.into_iter().zip([health, 0.0, 0.0]) {
+            text.push_str(&line([axis, 0.0, 0.0, last]));
+        }
+        let mut broadcast = Broadcast::default();
+        broadcast.add(text.as_bytes())?;
+        Ok(broadcast)
+    }
+
+    fn huawei_stream(slots: &[u8], day_offset: f64) -> Result<Vec<u8>> {
+        let mut stream = Vec::new();
+        for (index, &slot) in slots.iter().enumerate() {
+            let source = broadcast(slot, PLACE, HEALTHY)?;
+            if index == 0 {
+                let gps = &source.records[&(System::Gps, 1)][0];
+                stream.extend(rtcm::frame(&from_navigation(gps)?.encode()?)?);
+            }
+            let mut message = from_navigation(&source.records[&(System::Glonass, slot)][0])?;
+            *message.values.get_mut("nt").context("nt")? += day_offset;
+            stream.extend(rtcm::frame(&message.encode()?)?);
+        }
+        Ok(stream)
+    }
+
+    fn huawei_notes(stream: &[u8], broadcast: &Broadcast) -> Result<Vec<String>> {
+        validate_fresh(stream, Instant::parse(AT)?, Origin::Huawei(broadcast))
+    }
+
+    fn huawei_refusal(stream: &[u8], broadcast: &Broadcast) -> Result<String> {
+        match huawei_notes(stream, broadcast) {
+            Ok(notes) => anyhow::bail!("accepted: {notes:?}"),
+            Err(error) => Ok(error.to_string()),
+        }
+    }
+
+    #[test]
+    fn any_glonass_day_lag_is_accepted_when_the_broadcast_confirms_the_position() -> Result<()> {
+        let current = broadcast(1, PLACE, HEALTHY)?;
+        assert!(huawei_notes(&huawei_stream(&[1], 0.0)?, &current)?.is_empty());
+        for day_offset in [1.0, -8.0, -9.0, -400.0] {
+            let stream = huawei_stream(&[1], day_offset)?;
+            assert_eq!(
+                huawei_notes(&stream, &current)?,
+                [format!(
+                    "AGNSS: 1 GLONASS ephemerides carry a day {day_offset:+} from their time of day"
+                )]
+            );
+            assert!(validate_fresh(&stream, Instant::parse(AT)?, Origin::Open).is_err());
+        }
+        let error = huawei_refusal(&huawei_stream(&[1], 2.0)?, &current)?;
+        assert!(error.contains("AGNSS GLONASS day +2"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_glonass_position_away_from_the_broadcast_is_refused() -> Result<()> {
+        let elsewhere = broadcast(1, OTHER_PLACE, HEALTHY)?;
+        for day_offset in [0.0, -9.0] {
+            let error = huawei_refusal(&huawei_stream(&[1], day_offset)?, &elsewhere)?;
+            assert!(
+                error.contains("slot 1 is 1000 m from its broadcast position"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_glonass_day_needs_a_healthy_broadcast_record() -> Result<()> {
+        let absent = broadcast(2, PLACE, HEALTHY)?;
+        let unhealthy = broadcast(1, OTHER_PLACE, UNHEALTHY)?;
+        for unusable in [&absent, &unhealthy] {
+            assert!(huawei_notes(&huawei_stream(&[1], 0.0)?, unusable)?.is_empty());
+            let error = huawei_refusal(&huawei_stream(&[1], -9.0)?, unusable)?;
+            assert!(error.contains("no healthy broadcast record"), "{error}");
+        }
+        let notes = huawei_notes(&huawei_stream(&[1, 2], -9.0)?, &absent)?;
+        assert_eq!(
+            notes,
+            [
+                "AGNSS: 1 GLONASS ephemerides have no healthy broadcast record to confirm their position",
+                "AGNSS: 2 GLONASS ephemerides carry a day -9 from their time of day",
+            ]
+        );
+        Ok(())
+    }
 }
