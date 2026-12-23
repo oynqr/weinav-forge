@@ -15,6 +15,7 @@ pub const COEFFICIENT_BITS: [usize; 20] = [
     38, 38, 37, 37, 36, 34, 33, 32, 30, 29, 27, 25, 23, 22, 20, 19, 17, 16, 14, 13,
 ];
 pub const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+const BITS_LOST_TO_BYTE_ROUNDING: std::ops::Range<usize> = 1..8;
 
 pub fn decompress(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     ensure!(
@@ -118,7 +119,7 @@ pub struct Arc {
     pub af0: f64,
     pub af1: f64,
     pub coefficients: [[f64; 20]; 3],
-    pub padded_coefficient: bool,
+    pub padding_bits: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +286,7 @@ pub fn decode_nav(bytes: &[u8], system: System, leap: u8) -> Result<BTreeMap<u8,
             let af0 = reader.signed(31)? as f64 * 2_f64.powi(-34);
             let af1 = reader.signed(25)? as f64 * 2_f64.powi(-50);
             let mut coefficients = [[0.0; 20]; 3];
-            let mut padded_coefficient = false;
+            let mut padding_bits = 0;
             for (axis, values) in coefficients.iter_mut().enumerate() {
                 for (index, (&width, value)) in COEFFICIENT_BITS.iter().zip(values).enumerate() {
                     let final_coefficient = system == System::Qzs
@@ -293,9 +294,12 @@ pub fn decode_nav(bytes: &[u8], system: System, leap: u8) -> Result<BTreeMap<u8,
                         && arc_index + 1 == arc_count
                         && axis == 2
                         && index == 19;
-                    let integer = if final_coefficient && reader.remaining() == width - 4 {
-                        padded_coefficient = true;
-                        reader.signed(width - 4)? << 4
+                    let missing_bits = width.saturating_sub(reader.remaining());
+                    let integer = if final_coefficient
+                        && BITS_LOST_TO_BYTE_ROUNDING.contains(&missing_bits)
+                    {
+                        padding_bits = missing_bits;
+                        reader.signed(width - missing_bits)? << missing_bits
                     } else {
                         reader.signed(width)?
                     };
@@ -320,7 +324,7 @@ pub fn decode_nav(bytes: &[u8], system: System, leap: u8) -> Result<BTreeMap<u8,
                 af0,
                 af1,
                 coefficients,
-                padded_coefficient,
+                padding_bits,
             });
         }
         ensure!(
@@ -353,6 +357,77 @@ pub fn decode_nav(bytes: &[u8], system: System, leap: u8) -> Result<BTreeMap<u8,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bits::Writer;
+
+    const ARCS: u64 = 14;
+    const ARC_UNITS: u64 = 43_200 / 16;
+    const WEEK_UNITS: u64 = 604_800 / 16;
+    const FINAL_COEFFICIENT: i64 = 0xfff;
+
+    fn nav(satellites: u64) -> Result<Vec<u8>> {
+        let mut writer = Writer::default();
+        writer.unsigned(8, satellites)?;
+        for svid in 1..=satellites {
+            writer.unsigned(8, svid)?;
+            writer.unsigned(6, ARCS)?;
+            for width in [2, 8, 16, 16, 16, 16, 32] {
+                writer.unsigned(width, 0)?;
+            }
+            for arc in 0..ARCS {
+                writer.unsigned(13, 2450)?;
+                writer.unsigned(8, 0)?;
+                writer.unsigned(16, arc * ARC_UNITS)?;
+                writer.unsigned(16, (arc + 1) * ARC_UNITS % WEEK_UNITS)?;
+                writer.signed(31, 0)?;
+                writer.signed(25, 0)?;
+                for _ in 0..3 {
+                    for &width in &COEFFICIENT_BITS[..19] {
+                        writer.signed(width, 0)?;
+                    }
+                    writer.signed(COEFFICIENT_BITS[19], FINAL_COEFFICIENT)?;
+                }
+            }
+        }
+        Ok(writer.finish())
+    }
+
+    #[test]
+    fn qzss_bits_lost_to_byte_rounding_are_zero_filled() -> Result<()> {
+        for (satellites, lost_bits) in [(1, 6), (2, 4), (3, 2)] {
+            let complete = nav(satellites)?;
+            let rounded_down = &complete[..complete.len() - 1];
+            let decoded = decode_nav(rounded_down, System::Qzs, 18)?;
+            assert_eq!(decoded.len() as u64, satellites);
+            let arcs: Vec<_> = decoded.values().flat_map(|s| &s.arcs).collect();
+            let (last, others) = arcs.split_last().unwrap();
+            assert_eq!(last.padding_bits, lost_bits);
+            assert_eq!(
+                last.coefficients[2][19],
+                (FINAL_COEFFICIENT >> lost_bits << lost_bits) as f64 / 1024.0
+            );
+            for arc in others {
+                assert_eq!(arc.padding_bits, 0);
+                assert_eq!(arc.coefficients[2][19], FINAL_COEFFICIENT as f64 / 1024.0);
+            }
+            assert!(decode_nav(&complete[..complete.len() - 2], System::Qzs, 18).is_err());
+            assert!(decode_nav(rounded_down, System::Gps, 18).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qzss_without_lost_bits_is_not_padded() -> Result<()> {
+        let complete = nav(4)?;
+        let decoded = decode_nav(&complete, System::Qzs, 18)?;
+        assert!(
+            decoded
+                .values()
+                .flat_map(|s| &s.arcs)
+                .all(|a| a.padding_bits == 0)
+        );
+        assert!(decode_nav(&complete[..complete.len() - 1], System::Qzs, 18).is_err());
+        Ok(())
+    }
 
     #[test]
     fn chebyshev_derivatives_match_finite_differences() -> Result<()> {
@@ -363,7 +438,7 @@ mod tests {
             af0: 0.0,
             af1: 0.0,
             coefficients: [[0.0; 20]; 3],
-            padded_coefficient: false,
+            padding_bits: 0,
         };
         arc.coefficients[0][3] = 2.0e7;
         let t = 15_000.0;

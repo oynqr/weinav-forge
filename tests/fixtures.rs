@@ -1098,20 +1098,20 @@ fn seed_and_extra_match_captured_bytes() -> Result<()> {
     );
     let other_seed_extra = fixture("HW_PGNSS_EXTRA.sample")?;
     assert_ne!(&extra[0x1858..0x1860], &other_seed_extra[0x1858..0x1860]);
-    let mut padded = 0;
+    let mut padding_bits = 0;
     for system in System::ALL {
         let nav = seed.nav(system)?;
         for sat in nav.values() {
             assert_eq!(sat.arcs.len(), 14);
             for arc in &sat.arcs {
-                padded += usize::from(arc.padded_coefficient);
+                padding_bits += arc.padding_bits;
                 let state = arc.evaluate((arc.start + arc.end) / 2.0)?;
                 let radius = state.position.iter().map(|x| x * x).sum::<f64>().sqrt();
                 assert!((2.0e7..5.0e7).contains(&radius));
             }
         }
     }
-    assert_eq!(padded, 1);
+    assert_eq!(padding_bits, 4);
     Ok(())
 }
 

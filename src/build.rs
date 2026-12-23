@@ -653,16 +653,17 @@ pub fn assemble(
         );
         product.notes.extend(notes);
         product.files.insert("HW_PGNSS_EXTRA".into(), extra);
-        if inputs
+        let padding_bits: usize = inputs
             .satellites
             .values()
             .flat_map(|s| s.values())
             .flat_map(|s| &s.arcs)
-            .any(|a| a.padded_coefficient)
-        {
-            product
-                .notes
-                .push("QZSS: final seed coefficient uses four documented zero padding bits".into());
+            .map(|a| a.padding_bits)
+            .sum();
+        if padding_bits > 0 {
+            product.notes.push(format!(
+                "QZSS: final seed coefficient uses {padding_bits} zero padding bits"
+            ));
         }
     } else {
         let klobuchar = inputs.klobuchar()?;
